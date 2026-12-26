@@ -1,21 +1,70 @@
 # Quittance contracts
 
-Multi-crate [Cargo workspace][cargo-workspace] that owns the on-chain
-Quittance contracts. The frontend (`frontend/`) and backend (`backend/`)
-are separate projects and are not touched from this directory.
+The Rust crates in this directory are maintained in one Cargo workspace.
+Every crate directory containing a `Cargo.toml` is a workspace member; package
+metadata, the Soroban SDK version, and the lockfile are shared from
+`contracts/Cargo.toml`. The SDK is pinned to `25.3.1` so contract and helper
+crates use compatible Soroban types and protocol APIs.
 
-## Workspace members
+The workspace includes deployable contracts and `rlib`-only libraries. All
+members are formatted, linted, and tested together. Only members whose library
+target includes `cdylib` are built as WebAssembly contracts; `rlib`-only
+helpers are deliberately excluded from that build.
 
-These crates are listed in `contracts/Cargo.toml` and share a lockfile and
-release profile:
+## Contract crates
 
-| Crate | Purpose |
+| Crate | Package | Use |
+|---|---|---|
+| [`invoice_escrow`](invoice_escrow/README.md) | `invoice-escrow` | Holds a token payment for an invoice key until release, refund, or reclaim; optional confirmation quorum gating. |
+
+## Invoice key derivation
+
+The shared rlib crate `contracts/invoice_key` (package `quittance-invoice-key`)
+defines one on-chain identity for an invoice: a 32-byte key computed as
+
+```text
+SHA256(
+    u32_be(len(DOMAIN))     || DOMAIN bytes ||
+    u32_be(len(network_id)) || network_id UTF-8 ||
+    u32_be(len(invoice_id)) || invoice_id UTF-8
+)
+```
+
+- `DOMAIN` is `Quittance/InvoiceKey/v1`.
+- `network_id` is the canonical Stellar network passphrase (testnet:
+  `Test SDF Network ; September 2015`; public:
+  `Public Global Stellar Network ; September 2015`), so the same invoice id on
+  testnet and public yields different keys.
+- `invoice_id` is the exact UTF-8 invoice id string. No case folding or
+  normalisation is applied, so upper-case and lower-case UUID text hash
+  differently; non-UUID ids from imported backups are accepted as raw UTF-8.
+
+On-chain callers use `invoice_key_from_env!` (expands with the caller's
+`soroban-sdk` version, so SDK 25 and SDK 27 crates compile against the shared
+crate) or `InvoiceKey::derive` for pure Rust. The TypeScript mirrors
+`backend/src/utils/invoice-key.ts` and `frontend/lib/invoiceKey.ts` produce the
+same bytes and all implementations are checked against the shared fixture
+`contracts/invoice_key/fixtures/invoice_key_vectors.tsv`.
+
+Crates using the shared key:
+
+| Crate | Use |
 |---|---|
-| `example` | Smoke-test crate so the workspace builds |
-| `expiry_check` | Invoice expiry validation |
-| `init_once` | One-shot contract initialization guard |
-| `max_amount` | Upper-bound amount validation |
-| `min_amount` | Lower-bound amount validation |
+| `dispute_flag` | `PaymentV2(BytesN<32>)` storage keys and public API |
+| `invoice_status_history` | `HistoryV2(BytesN<32>)` storage keys and public API |
+| `issuer_rotation` | `IssuerV2` / `RotatedV2` storage keys and public API |
+| `settlement_batch_id` | batch invoices are `BytesN<32>` keys, sorted lexicographically by raw unsigned byte order |
+| `payer_allowlist_per_invoice` | `AllowlistV2(BytesN<32>)` storage keys and public API |
+
+Each migrated crate keeps the legacy storage-key enum variant beside the new
+`V2` variant so old Symbol/String-keyed layouts cannot collide with the new
+keys. The backend invoice DTO exposes `invoiceKey` (hex) for every invoice.
+The receipt anchor in `quittance_receipt_hash` is not migrated: it is keyed by
+`(seller, invoice_id)` so each seller has its own anchor namespace, and it
+keeps the `anchor(seller, invoice_id, digest)` signature.
+`invoice_id_format_validator` only validates the fixed display format
+(`INV<10 digits><2 digit checksum>`); it does not define the on-chain identity
+and does not use `invoice_key`.
 
 New Soroban contracts should be added as additional `[workspace] members` in
 `contracts/Cargo.toml` and inherit shared metadata from `[workspace.package]`.
@@ -64,52 +113,92 @@ that compile for both on-chain (Soroban) and off-chain (backend) use.
 | `error_codes` | Shared Soroban contract error codes with stable numeric values |
 | `usdc_testnet_issuer` | USDC testnet issuer address constant |
 | `quittance_receipt_hash` | Receipt hash helper for Quittance payments |
+| `admin_control` | Shared two-step admin control rlib (init, require_admin, propose, accept, cancel_proposal, renounce) |
 
 ## Prerequisites
 
-- [Rust toolchain][rust] (stable)
-- `cargo` on `PATH`
+Install Rust with `rustup`. The `rust-toolchain.toml` in this directory pins
+the compiler and installs the `wasm32v1-none` target and the
+`rustfmt` and `clippy` components.
 
 ## Run locally
 
-Workspace crates:
+Run these commands from `contracts/`:
 
 ```bash
-cd contracts
-make test          # equivalent to: cargo test --workspace
+make fmt            # cargo fmt --all -- --check
+make clippy         # cargo clippy --workspace --all-targets -- -D warnings
+make test           # cargo test --workspace
+make wasm           # release-build cdylib members and enforce the size budget
 ```
 
-Direct equivalents (no make):
+Other useful targets:
 
 ```bash
-cd contracts
-cargo build  --workspace
-cargo check  --workspace --all-targets
-cargo test   --workspace
-cargo fmt    --all -- --check
+make build          # cargo build --workspace
+make check          # cargo check --workspace --all-targets
+make clean          # cargo clean
 ```
 
-To target a single workspace member:
+To run one crate's tests, use its Cargo package name, for example:
 
 ```bash
-cargo test -p expiry_check
+cargo test -p quittance-expiry-check
 ```
 
-Standalone helper crates can be tested individually from their own
-directories (they are not part of the workspace):
-
-```bash
-cd contracts/amount_scale && cargo test
-cd contracts/paid_status && cargo test
-cd contracts/invoice_claim && cargo test
-```
+The WebAssembly size limit is recorded in `wasm-size-budget.json`. The `wasm`
+target prints each generated artifact's size and fails if any contract exceeds
+that budget.
 
 ## Continuous integration
 
-`.github/workflows/contracts.yml` runs workspace tests on every push or
-pull request that changes files under `contracts/**` (or the workflow file
-itself). The workflow is path-filtered so PRs that only touch `frontend/`,
-`backend/`, `db/`, or the deploy docs do not trigger it and cannot fail it.
+`.github/workflows/contracts.yml` runs for changes under `contracts/**` and
+for changes to the workflow itself. It checks formatting and clippy across the
+whole workspace, shards tests across four jobs, and builds and size-checks all
+`cdylib` members for WebAssembly. Cargo registry and build artifacts are
+cached, and each job has a timeout.
 
-[cargo-workspace]: https://doc.rust-lang.org/book/ch14-03-cargo-workspaces.html
-[rust]: https://www.rust-lang.org/tools/install
+### Receipt anchor deployment
+
+Install Stellar CLI 27.0.0, Rust 1.91.1 with the `wasm32v1-none` target
+(Stellar CLI refuses the workspace's 1.91.0 pin for contract builds; set
+`QUITTANCE_CONTRACT_TOOLCHAIN` to use another supported toolchain), Node and
+jq. Run `npm ci --prefix backend` for the SDK used to read the instance
+ledger. The deployment scripts build only the receipt anchor
+(`quittance_receipt_hash`) from the workspace, using the shared
+`contracts/Cargo.lock`; the other members are example contracts and
+application-specific helpers.
+
+```sh
+scripts/contracts/build.sh
+scripts/contracts/bindings.sh
+QUITTANCE_DEPLOYER_IDENTITY=my-testnet-key scripts/contracts/deploy.sh testnet quittance_receipt_hash
+scripts/contracts/verify.sh testnet quittance_receipt_hash
+```
+
+The deployer can be a Stellar CLI identity or a seed in the
+`STELLAR_ACCOUNT` environment variable. Use a funded account on the
+selected network. `scripts/contracts/config.json` holds the RPC defaults
+and per-network constructor arguments. Set `STELLAR_RPC_URL` to use a
+different RPC on the same network. For local verification, start a
+Stellar Quickstart instance in local mode and use the `local` network argument.
+
+The manifests in `deployments/` record the current contract and its
+deployment history. Repeated deployment reuses an existing instance when the
+Wasm and constructor settings match. Set `QUITTANCE_DEPLOYMENT_MANIFEST` to
+use an alternate manifest in a temporary environment. The testnet entry in
+`deployments/testnet.json` is written by
+`scripts/contracts/deploy.sh testnet quittance_receipt_hash` and must be
+redeployed for the seller-keyed `anchor(seller, invoice_id, digest)` contract
+before it is used.
+
+The applications do not read the manifests. The backend takes the contract ID
+from `RECEIPT_ANCHOR_CONTRACT_ID` and returns it to the frontend with the
+prepared anchor; the browser simulates and submits the call through
+`NEXT_PUBLIC_SOROBAN_RPC_URL` (testnet default
+`https://soroban-testnet.stellar.org`).
+
+`.github/workflows/receipt-anchor.yml` checks that
+`contracts/bindings/receipt-anchor.json` matches the interface of the
+compiled Wasm, then deploys twice and verifies the contract on its own local
+Quickstart container.

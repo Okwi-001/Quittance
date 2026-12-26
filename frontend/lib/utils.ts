@@ -1,4 +1,5 @@
 import { type ClassValue, clsx } from 'clsx';
+import { getPublicConfig } from './config';
 
 /**
  * Merge class names
@@ -85,7 +86,7 @@ export function getTimeRemaining(expiresAt: string | Date): string {
  * Generate share URL
  */
 export function getShareUrl(invoiceId: string): string {
-  const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+  const baseUrl = getPublicConfig().appUrl;
   return `${baseUrl}/pay/${invoiceId}`;
 }
 
@@ -100,6 +101,8 @@ export function getStatusColor(status: string): string {
       return 'text-blue-600 bg-blue-50';
     case 'pending':
       return 'text-yellow-600 bg-yellow-50';
+    case 'claimable':
+      return 'text-sky-600 bg-sky-50';
     case 'expired':
       return 'text-red-600 bg-red-50';
     case 'cancelled':

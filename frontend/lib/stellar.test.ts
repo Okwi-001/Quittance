@@ -14,8 +14,11 @@ vi.mock('@stellar/freighter-api', () => ({
 
 import {
   formatStellarAmount,
+  verifySponsoredTrustlineEnvelope,
+  NETWORK_PASSPHRASE,
   isValidPublicKey,
   checkWalletConnection,
+  isWalletAllowed,
   requestWalletAccess,
   getUserPublicKey,
   buildPaymentTransaction,
@@ -141,6 +144,18 @@ describe('Freighter network checks', () => {
       networkPassphrase: 'FUTURENET',
     });
     await expect(getWalletNetwork()).resolves.toBe('UNKNOWN');
+  });
+
+  it('isWalletAllowed reports allowance without prompting', async () => {
+    (isAllowed as any).mockResolvedValue(true);
+    await expect(isWalletAllowed()).resolves.toBe(true);
+    expect(setAllowed).not.toHaveBeenCalled();
+
+    (isAllowed as any).mockResolvedValue(false);
+    await expect(isWalletAllowed()).resolves.toBe(false);
+
+    (isAllowed as any).mockRejectedValue(new Error('locked'));
+    await expect(isWalletAllowed()).resolves.toBe(false);
   });
 
   it('detects mismatch and clears it for the expected network', () => {
@@ -362,4 +377,29 @@ it('builds one strict-receive operation with exact delivery, bounded spend and i
   });
   expect(tx.memo.value?.toString()).toBe('invoice');
   expect(tx.timeBounds?.maxTime).toBe(String(maxTime));
+});
+
+describe('sponsored trustline envelope validation', () => {
+  it('accepts the exact signed three-operation envelope and rejects a different asset or hash', () => {
+    const payer = StellarSdk.Keypair.random();
+    const sponsor = StellarSdk.Keypair.random();
+    const issuer = StellarSdk.Keypair.random().publicKey();
+    const tx = new StellarSdk.TransactionBuilder(new StellarSdk.Account(payer.publicKey(), '10'), {
+      fee: StellarSdk.BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(StellarSdk.Operation.beginSponsoringFutureReserves({
+        source: sponsor.publicKey(), sponsoredId: payer.publicKey(),
+      }))
+      .addOperation(StellarSdk.Operation.changeTrust({ asset: new StellarSdk.Asset('USDC', issuer) }))
+      .addOperation(StellarSdk.Operation.endSponsoringFutureReserves({}))
+      .setTimeout(120)
+      .build();
+    tx.sign(sponsor);
+    const verify = (hash: string, code = 'USDC') => verifySponsoredTrustlineEnvelope(
+      tx.toXDR(), hash, sponsor.publicKey(), payer.publicKey(), code, issuer,
+    );
+    expect(verify(tx.hash().toString('hex')).transaction.source).toBe(payer.publicKey());
+    expect(() => verify(tx.hash().toString('hex'), 'EURC')).toThrow(/match this trustline/);
+    expect(() => verify('a'.repeat(64))).toThrow(/Invalid sponsorship envelope/);
+  });
 });

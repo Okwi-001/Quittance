@@ -1,4 +1,4 @@
-use soroban_sdk::{contracterror, contracttype, Symbol};
+use soroban_sdk::{contracterror, contracttype, BytesN, Symbol};
 
 /// Invoice statuses recorded by this log.
 #[contracttype]
@@ -23,8 +23,16 @@ pub struct Transition {
 #[contracttype]
 #[derive(Clone)]
 pub(crate) enum DataKey {
+    /// Legacy administrator slot; retained after moving admin state to the
+    /// namespaced shared admin control.
+    #[allow(dead_code)]
     Admin,
+    /// Legacy v1 key: Symbol invoice id. Retained so v2 keys cannot collide
+    /// with the old layout.
+    #[allow(dead_code)]
     History(Symbol),
+    /// v2 key: 32-byte invoice key derived from domain, network id and id.
+    HistoryV2(BytesN<32>),
 }
 
 /// Errors returned when a transition cannot be appended.
@@ -36,4 +44,6 @@ pub enum Error {
     UnchangedStatus = 1,
     /// The next entry must start at the previous entry's destination.
     DisconnectedTransition = 2,
+    /// The admin renounced; appending is permanently disabled.
+    AdminRenounced = 3,
 }

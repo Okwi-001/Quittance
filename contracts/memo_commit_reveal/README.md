@@ -10,8 +10,8 @@ digest — the memo contents are never published at commit time.
 This crate is a self-contained learning/utility primitive. It is **not** wired
 into the Quittance frontend, backend, or any other contract in this
 repository — it ships and is tested entirely on its own, exactly like the
-other crates under `contracts/`. It is also *not* a member of the root
-workspace; it declares its own standalone workspace in its `Cargo.toml`.
+other crates under `contracts/`. It is a member of the shared `contracts/` Cargo workspace, but remains
+independently usable as a focused utility primitive.
 
 ## What it does
 
@@ -128,9 +128,7 @@ The suite is split across four integration test files plus a unit-test module:
 ## Building for wasm
 
 ```bash
-# The Soroban environment requires `wasm32v1-none` on Rust 1.84+.
-# On Rust 1.81 and older use `wasm32-unknown-unknown` instead.
-rustup target add wasm32v1-none
+# The pinned contracts toolchain installs this target automatically.
 cargo build \
   --manifest-path contracts/memo_commit_reveal/Cargo.toml \
   --target wasm32v1-none \
@@ -144,9 +142,34 @@ cargo build \
 - Deployment scripts or testnet/mainnet deployment.
 - Per-payer commitment namespaces — commitments are global in this primitive.
 - Time-locked reveals, penalty bonds, or dispute handling.
-- Changes to `contracts/Cargo.toml` — this crate stays a standalone
-  workspace, like most crates under `contracts/`.
+- Changes to this crate's business logic or SDK-specific API.
 
 ## License
 
 MIT.
+
+## Authorization and Storage
+
+- `commit(committer, hash)` requires `committer.require_auth()` and stores a
+  `Commitment { committer, expires_at }` in the **persistent** entry
+  `DataKey::Commitment(hash)`. `expires_at` is
+  `ledger().sequence() + COMMITMENT_TTL_LEDGERS` where
+  `COMMITMENT_TTL_LEDGERS = 120_960`.
+- `reveal(memo)` and `cancel(hash)` load the stored committer and require that
+  committer's authorization; callers cannot reveal or cancel someone else's
+  commitment.
+- After `expires_at`, `reveal` returns `Error::Expired` (code `2`) and leaves
+  the commitment intact. Anyone may call `clear_expired(hash)` without auth to
+  remove an expired commitment; before expiry it returns `false`.
+- Persistent commitment and expiry entries extend TTL via
+  `contracts/storage_ttl::bump_persistent` (`TTL_THRESHOLD = 30 * 17_280` = 30 days,
+  `TTL_LEDGERS = 90 * 17_280` = 90 days). Persistent retention outlives the
+  logical 7-day commitment expiry. Logical expiry is fixed at commit time and is not
+  extended by TTL bumps.
+- Events: `CommittedEvent`, `RevealedEvent`, `CancelledEvent` and
+  `ExpiredClearedEvent` include the committer. Existing error discriminant
+  `MemoTooLong = 1` is unchanged; `Expired = 2` is appended.
+- Migration note: old commitments without a stored committer and expiry cannot
+  be safely revealed; cancel/clear them before upgrading.
+- Negative tests in `tests/auth_expiry.rs` use explicit `MockAuth` entries and
+  assert expiry and TTL behavior.

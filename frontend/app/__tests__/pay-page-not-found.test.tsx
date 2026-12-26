@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import PaymentPage from '../pay/[id]/page';
 import { invoiceApi } from '@/lib/api';
+import { renderWithTestCache } from './test-query-provider';
 
 const paramsState = { id: 'inv_1' };
 
@@ -15,6 +16,8 @@ vi.mock('sonner', () => ({
 }));
 
 vi.mock('@/lib/api', () => ({
+  invoiceEventsUrl: () => null,
+  sellerEventsUrl: () => null,
   invoiceApi: {
     getById: vi.fn(),
     getPaymentInfo: vi.fn(),
@@ -77,7 +80,7 @@ describe('PaymentPage unknown pay link', () => {
       response: { status: 404, data: { code: 'INVOICE_NOT_FOUND' } },
     });
 
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect(await screen.findByText('Invoice Not Found')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /pay with freighter/i })).not.toBeInTheDocument();
@@ -89,7 +92,7 @@ describe('PaymentPage unknown pay link', () => {
     vi.mocked(invoiceApi.getById).mockRejectedValue(new Error('Network Error'));
     vi.mocked(invoiceApi.getPaymentInfo).mockRejectedValue(new Error('Network Error'));
 
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect(await screen.findByText('Could not load invoice')).toBeInTheDocument();
     expect(screen.queryByText('Invoice Not Found')).not.toBeInTheDocument();
@@ -102,7 +105,7 @@ describe('PaymentPage unknown pay link', () => {
       data: { paymentUrl: 'https://app.quittance.test/pay/inv_1' },
     } as never);
 
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect(await screen.findByRole('button', { name: /pay with freighter/i })).toBeInTheDocument();
     expect(screen.getByText('INV-VALID')).toBeInTheDocument();
@@ -118,13 +121,13 @@ describe('PaymentPage unknown pay link', () => {
       data: { paymentUrl: 'https://app.quittance.test/pay/inv_1' },
     } as never);
 
-    const view = render(<PaymentPage />);
+    const view = renderWithTestCache(<PaymentPage />);
     expect(await screen.findByText('INV-VALID')).toBeInTheDocument();
 
     paramsState.id = 'missing';
     vi.mocked(invoiceApi.getById).mockRejectedValue({ response: { status: 404 } });
     vi.mocked(invoiceApi.getPaymentInfo).mockRejectedValue({ response: { status: 404 } });
-    view.rerender(<PaymentPage />);
+    view.rerenderWithTestCache(<PaymentPage />);
 
     expect(await screen.findByText('Invoice Not Found')).toBeInTheDocument();
     expect(screen.queryByText('INV-VALID')).not.toBeInTheDocument();

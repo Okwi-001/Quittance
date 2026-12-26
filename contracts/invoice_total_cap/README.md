@@ -11,8 +11,8 @@ untouched.
 This crate is a self-contained learning/utility primitive. It is **not** wired
 into the Quittance frontend, backend, or any other contract in this
 repository — it ships and is tested entirely on its own, exactly like the
-other crates under `contracts/`. It is also *not* a member of the root
-workspace; it declares its own standalone workspace in its `Cargo.toml`.
+other crates under `contracts/`. It is a member of the shared `contracts/` Cargo workspace, but remains
+independently usable as a focused utility primitive.
 
 ## What it does
 
@@ -143,9 +143,7 @@ The suite is split across four integration test files plus a unit-test module:
 ## Building for wasm
 
 ```bash
-# The Soroban environment requires `wasm32v1-none` on Rust 1.84+.
-# On Rust 1.81 and older use `wasm32-unknown-unknown` instead.
-rustup target add wasm32v1-none
+# The pinned contracts toolchain installs this target automatically.
 cargo build \
   --manifest-path contracts/invoice_total_cap/Cargo.toml \
   --target wasm32v1-none \
@@ -159,9 +157,42 @@ cargo build \
 - Deployment scripts or testnet/mainnet deployment.
 - Multi-asset caps, per-seller caps, or cap changes that retroactively
   invalidate already-recorded invoices.
-- Changes to `contracts/Cargo.toml` — this crate stays a standalone
-  workspace, like most crates under `contracts/`.
+- Changes to this crate's business logic or SDK-specific API.
 
 ## License
 
 MIT.
+
+## Admin control and migration
+
+This contract adopts the shared `contracts/admin_control` rlib (issue #1256)
+and exposes the identical admin surface:
+
+```text
+admin() -> Result<Address, AdminError>
+pending_admin() -> Option<Address>
+propose_admin(new_admin: Address) -> Result<(), AdminError>
+accept_admin() -> Result<(), AdminError>
+cancel_admin_proposal() -> Result<(), AdminError>
+renounce_admin(confirm: bool) -> Result<(), AdminError>
+```
+
+- The constructor calls `admin_control::init`. The admin and pending admin live
+  in namespaced instance keys `prefixed("v1:admin")` and
+  `prefixed("v1:pending_admin")` (see `contracts/admin_control/README.md`).
+- Privileged writes call `admin_control::require_admin`, which requires the
+  stored admin's authorization and extends the instance TTL. No privileged
+  entry point accepts an explicit admin argument.
+- Every admin transition publishes an actor-named event defined by
+  `admin_control`; TTL is extended on privileged writes with
+  `contracts/storage_ttl` (`TTL_THRESHOLD = 30 * 17_280` = 30 days,
+  `TTL_LEDGERS = 90 * 17_280` = 90 days).
+- Edge-case tests cover accept-after-transfer, a contract-address admin,
+  renounce with a pending proposal, and confirmation-required renunciation.
+- Legacy migration note: these contracts previously stored their admin under
+  the crate's own storage key. On upgrade, copy the existing admin into the
+  namespaced `v1:admin` instance slot before enabling the new code, then drop
+  the old key; do not call `init` on a migrated contract. Callers must remove
+  the old explicit `admin` argument where applicable. Pending old proposals are
+  not migrated; start a fresh two-step transfer after migration. See
+  `contracts/admin_control/README.md` for the full migration steps.

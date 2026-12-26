@@ -43,20 +43,19 @@ use soroban_sdk::{Env, IntoVal, Val};
 /// when the caller does not need a custom threshold.
 ///
 /// When the remaining TTL of a ledger entry is **at or below**
-/// `DEFAULT_THRESHOLD`, the extension is applied.  If the remaining TTL
-/// is above the threshold, `extend_ttl` is a no-op.  The value is chosen
-/// to be large enough that even slow-moving contracts have ample time to
-/// call `extend_ttl` before the entry actually expires (the minimum TTL
-/// on Testnet / Futurenet is typically 16 ledgers ≈ 80 seconds).
-pub const DEFAULT_THRESHOLD: u32 = 100;
+/// `DEFAULT_THRESHOLD`, the extension is applied. If the remaining TTL
+/// is above the threshold, `extend_ttl` is a no-op. Production retention:
+/// 30 days at 5-second ledger close (17,280 ledgers/day) = 518,400 ledgers.
+/// This gives contracts 30 days of headroom to renew before an entry expires.
+pub const DEFAULT_THRESHOLD: u32 = 30 * 17_280;
 
 /// The default number of ledgers that the convenience helpers append
 /// when the caller does not provide a custom value.
 ///
-/// This is deliberately conservative: 120 ledgers ≈ 10 minutes on
-/// Testnet / Futurenet.  Production contracts should tune this to the
-/// maximum allowed by the current network configuration.
-pub const DEFAULT_LEDGERS: u32 = 120;
+/// Production retention: 90 days = 1,555,200 ledgers. This stays inside the
+/// network's 6,312,000-ledger `max_entry_ttl` (~365 days) while keeping an
+/// entry alive for 60 days after the renewal threshold is crossed.
+pub const DEFAULT_LEDGERS: u32 = 90 * 17_280;
 
 // ---------------------------------------------------------------------------
 // Instance storage
@@ -80,7 +79,9 @@ pub const DEFAULT_LEDGERS: u32 = 120;
 /// }
 /// ```
 pub fn bump_instance(env: &Env, threshold: u32, ledgers_to_add: u32) {
-    env.storage().instance().extend_ttl(threshold, ledgers_to_add);
+    env.storage()
+        .instance()
+        .extend_ttl(threshold, ledgers_to_add);
 }
 
 /// Convenience form of [`bump_instance`] that uses [`DEFAULT_THRESHOLD`]
@@ -117,7 +118,9 @@ pub fn bump_persistent<K>(env: &Env, key: &K, threshold: u32, ledgers_to_add: u3
 where
     K: IntoVal<Env, Val>,
 {
-    env.storage().persistent().extend_ttl(key, threshold, ledgers_to_add);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, ledgers_to_add);
 }
 
 /// Convenience form of [`bump_persistent`] that uses
@@ -155,7 +158,9 @@ pub fn bump_temporary<K>(env: &Env, key: &K, threshold: u32, ledgers_to_add: u32
 where
     K: IntoVal<Env, Val>,
 {
-    env.storage().temporary().extend_ttl(key, threshold, ledgers_to_add);
+    env.storage()
+        .temporary()
+        .extend_ttl(key, threshold, ledgers_to_add);
 }
 
 /// Convenience form of [`bump_temporary`] that uses
@@ -268,8 +273,16 @@ mod tests {
         // Sanity: the default helpers exist and are callable.
         // They will panic on Env::default() (no storage backend),
         // but the compiler verifies the delegation chain is wired.
-        assert_eq!(DEFAULT_THRESHOLD, 100);
-        assert_eq!(DEFAULT_LEDGERS, 120);
+        assert_eq!(DEFAULT_THRESHOLD, 30 * 17_280);
+        assert_eq!(DEFAULT_LEDGERS, 90 * 17_280);
+        // Production retention is at least 30/90 days and stays below the
+        // network's 6,312,000-ledger max_entry_ttl.
+        const {
+            assert!(DEFAULT_THRESHOLD >= 30 * 17_280);
+            assert!(DEFAULT_LEDGERS >= 90 * 17_280);
+            assert!(DEFAULT_LEDGERS <= 6_312_000);
+            assert!(DEFAULT_LEDGERS > DEFAULT_THRESHOLD);
+        }
     }
 
     #[test]
@@ -279,10 +292,12 @@ mod tests {
         // inclusive: `remaining_ttl == threshold` is treated as "extend now".
         let remaining_ttl = DEFAULT_THRESHOLD;
 
-        assert!(remaining_ttl <= DEFAULT_THRESHOLD,
-            "remaining TTL at the exact valid_until boundary must still extend");
-        assert!(!(DEFAULT_THRESHOLD + 1 <= DEFAULT_THRESHOLD),
-            "strictly above the threshold must not extend");
+        assert!(
+            remaining_ttl <= DEFAULT_THRESHOLD,
+            "remaining TTL at the exact valid_until boundary must still extend"
+        );
+        let strictly_above_threshold = DEFAULT_THRESHOLD + 1;
+        assert!(strictly_above_threshold > DEFAULT_THRESHOLD);
     }
 
     #[test]
@@ -299,8 +314,10 @@ mod tests {
         // Type-check: generic parameter K resolves to Symbol.
         #[allow(unused_variables)]
         {
-            let bump_p: fn(&Env, &soroban_sdk::Symbol, u32, u32) = bump_persistent::<soroban_sdk::Symbol>;
-            let bump_t: fn(&Env, &soroban_sdk::Symbol, u32, u32) = bump_temporary::<soroban_sdk::Symbol>;
+            let bump_p: fn(&Env, &soroban_sdk::Symbol, u32, u32) =
+                bump_persistent::<soroban_sdk::Symbol>;
+            let bump_t: fn(&Env, &soroban_sdk::Symbol, u32, u32) =
+                bump_temporary::<soroban_sdk::Symbol>;
             let bump_i: fn(&Env, u32, u32) = bump_instance;
             // The `*_default` wrappers supply the threshold and ledger counts
             // themselves, so their signatures carry no u32 arguments. They are
@@ -308,8 +325,10 @@ mod tests {
             // `extend_ttl` and panic, because `Env::default()` has no storage
             // host. Assigning them is enough for the compiler to check that the
             // wrappers still monomorphise for K = Symbol.
-            let bump_pd: fn(&Env, &soroban_sdk::Symbol) = bump_persistent_default::<soroban_sdk::Symbol>;
-            let bump_td: fn(&Env, &soroban_sdk::Symbol) = bump_temporary_default::<soroban_sdk::Symbol>;
+            let bump_pd: fn(&Env, &soroban_sdk::Symbol) =
+                bump_persistent_default::<soroban_sdk::Symbol>;
+            let bump_td: fn(&Env, &soroban_sdk::Symbol) =
+                bump_temporary_default::<soroban_sdk::Symbol>;
             let _ = (&key, bump_p, bump_t, bump_i, bump_pd, bump_td);
         }
     }
@@ -339,23 +358,6 @@ mod tests {
         // remaining, `extend_ttl(DEFAULT_THRESHOLD, …)` MUST apply the
         // bump.  One ledger later (threshold - 1 remaining) it still
         // fires, but at `threshold + 1` remaining it is a no-op.
-        assert!(
-            DEFAULT_THRESHOLD > 0,
-            "threshold must be positive so the boundary ledger is reachable"
-        );
-
-        // --- invariant: ledgers_to_add must exceed the threshold -----
-        // After extension the new remaining TTL becomes at least
-        // `ledgers_to_add`.  If `ledgers_to_add <= threshold`, the entry
-        // would already be back inside the threshold window on the very
-        // next ledger — a degenerate cycle that never escapes the bump.
-        assert!(
-            DEFAULT_LEDGERS > DEFAULT_THRESHOLD,
-            "DEFAULT_LEDGERS ({DEFAULT_LEDGERS}) must exceed \
-             DEFAULT_THRESHOLD ({DEFAULT_THRESHOLD}) so the extension \
-             pushes remaining TTL above the threshold"
-        );
-
         // --- boundary arithmetic -------------------------------------
         // Model the ledger timeline.  An entry created at ledger `L`
         // with TTL = threshold expires at `valid_until = L + threshold`.

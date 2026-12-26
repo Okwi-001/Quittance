@@ -7,11 +7,17 @@ vi.mock('../../services/stellar.service', () => ({
     checkHorizonHealth: vi.fn(),
   },
 }));
+vi.mock('../../services/soroban-rpc.service', () => ({
+  default: { checkHealth: vi.fn() },
+}));
 
 import healthDetailRouter from '../health-detail';
 import stellarService from '../../services/stellar.service';
+import { setConfigForTests } from '../../config/env';
+import sorobanRpcService from '../../services/soroban-rpc.service';
 
 const checkHorizonHealth = vi.mocked(stellarService.checkHorizonHealth);
+const checkSorobanRpcHealth = vi.mocked(sorobanRpcService.checkHealth);
 
 describe('GET /health/detail', () => {
   let server: Server;
@@ -40,12 +46,38 @@ describe('GET /health/detail', () => {
     checkHorizonHealth.mockResolvedValue({
       reachable: true,
       latestLedger: 5_432_100,
+      coreLatestLedger: 5_432_102,
+      historyLatestLedger: 5_432_100,
+      ledgerGap: 2,
+      latestLedgerClosedAt: new Date().toISOString(),
+      latestLedgerAgeSeconds: 0,
+      stale: false,
     });
+    checkSorobanRpcHealth.mockResolvedValue({ configured: true, reachable: true, latestLedger: 7_654_321 });
+  });
+
+  it('returns 503 and explains the observed ledger lag when Horizon is stale', async () => {
+    checkHorizonHealth.mockResolvedValue({
+      reachable: true,
+      latestLedger: 5_432_100,
+      coreLatestLedger: 5_432_120,
+      historyLatestLedger: 5_432_100,
+      ledgerGap: 20,
+      latestLedgerClosedAt: new Date(Date.now() - 120_000).toISOString(),
+      latestLedgerAgeSeconds: 120,
+      stale: true,
+    });
+    const { status, body } = await request();
+    expect(status).toBe(503);
+    expect(body.message).toBe('Horizon ledger is stale');
+    expect(body.horizonFreshness).toMatchObject({ ledgerGap: 20, latestLedgerAgeSeconds: 120, stale: true });
   });
 
   afterEach(async () => {
     vi.unstubAllEnvs();
+    setConfigForTests({});
     checkHorizonHealth.mockReset();
+    checkSorobanRpcHealth.mockReset();
     if (server) {
       await new Promise((resolve) => server.close(resolve));
       server = undefined as unknown as Server;
@@ -60,6 +92,7 @@ describe('GET /health/detail', () => {
       status: 'ok',
       network: expect.any(String),
       latestLedger: 5_432_100,
+      sorobanRpc: { configured: true, reachable: true, latestLedger: 7_654_321 },
       timestamp: expect.any(String),
       uptime: {
         seconds: expect.any(Number),
@@ -73,6 +106,13 @@ describe('GET /health/detail', () => {
     // uptime.seconds must be a non-negative integer and uptime.human derived from it
     expect(Number.isInteger(body.uptime.seconds)).toBe(true);
     expect(body.uptime.seconds).toBeGreaterThanOrEqual(0);
+  });
+
+  it('reports Soroban RPC as unconfigured without failing Horizon health', async () => {
+    checkSorobanRpcHealth.mockResolvedValue({ configured: false, reachable: false });
+    const { status, body } = await request();
+    expect(status).toBe(200);
+    expect(body.sorobanRpc).toEqual({ configured: false, reachable: false });
   });
 
   it('returns 503 when Horizon is unreachable', async () => {
@@ -96,8 +136,7 @@ describe('GET /health/detail', () => {
   });
 
   it('does not leak secrets in the response', async () => {
-    vi.stubEnv('SELLER_SECRET_KEY', 'SSECRETVALUE');
-    vi.stubEnv('STELLAR_SECRET', 'another-secret');
+    setConfigForTests({ SELLER_SECRET_KEY: 'SSECRETVALUE' });
 
     const { body } = await request();
     const serialized = JSON.stringify(body);
@@ -109,7 +148,7 @@ describe('GET /health/detail', () => {
   });
 
   it('honors STELLAR_NETWORK env var for the network field', async () => {
-    vi.stubEnv('STELLAR_NETWORK', 'PUBLIC');
+    setConfigForTests({ STELLAR_NETWORK: 'PUBLIC' });
 
     const { body } = await request();
 
@@ -119,7 +158,7 @@ describe('GET /health/detail', () => {
   });
 
   it('defaults network to TESTNET when STELLAR_NETWORK is unset', async () => {
-    vi.stubEnv('STELLAR_NETWORK', '');
+    setConfigForTests({ STELLAR_NETWORK: '' });
 
     const { body } = await request();
 
@@ -128,8 +167,7 @@ describe('GET /health/detail', () => {
   });
 
   it('reports an unknown network as invalid without probing Horizon', async () => {
-    vi.stubEnv('STELLAR_NETWORK', 'LOCALNET');
-    vi.stubEnv('STELLAR_HORIZON_URL', '');
+    setConfigForTests({ STELLAR_NETWORK: 'LOCALNET', STELLAR_HORIZON_URL: '' });
 
     const { status, body } = await request();
 
@@ -142,7 +180,7 @@ describe('GET /health/detail', () => {
   });
 
   it('exposes NODE_ENV via the environment field', async () => {
-    vi.stubEnv('NODE_ENV', 'test');
+    setConfigForTests({ NODE_ENV: 'test' });
 
     const { body } = await request();
 
@@ -162,6 +200,8 @@ describe('GET /health/detail', () => {
     expect(body.endpoints).toEqual({
       health: '/api/health',
       detail: '/api/health/detail',
+      live: '/api/health/live',
+      ready: '/api/health/ready',
     });
   });
 });

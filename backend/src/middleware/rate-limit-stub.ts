@@ -36,6 +36,10 @@
 import { Request, Response, NextFunction } from 'express';
 import { extractBaseAddress, StrKey } from '@stellar/stellar-sdk';
 import { isValidPublicKey } from '../utils/public-key-guard';
+import { batchConfigFromEnv } from '../utils/batch-create-guard';
+import { getConfig } from '../config/env';
+import { BoundedMap } from '../utils/bounded-map';
+import logger from '../utils/log';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -53,56 +57,45 @@ export interface RateLimitOptions {
 
 // ── In-memory store ─────────────────────────────────────────────────────────
 
-const store = new Map<string, RateLimitEntry>();
+// Each entry lives until its own window ends, so a long window is never cut
+// short. The cap bounds memory when many distinct clients arrive; at the cap
+// expired counters go first, then the oldest.
+const store = new BoundedMap<string, RateLimitEntry>(getConfig().rateLimitMaxKeys, 60_000);
 
 /** Clears all rate-limit counters (for tests). */
 export function clearRateLimitStore(): void {
   store.clear();
 }
 
-/** Periodic cleanup of expired entries so the store doesn't leak memory. */
-const CLEANUP_INTERVAL_MS = 60_000; // every 60 s
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, entry] of store.entries()) {
-    if (now > entry.resetAt) {
-      store.delete(key);
-    }
-  }
-}, CLEANUP_INTERVAL_MS).unref(); // .unref() so the timer doesn't prevent process exit
-
 // ── Shared consume helper ───────────────────────────────────────────────────
 
 /**
- * Increments the counter for `clientKey`. Returns true when the request is
- * allowed, false when it was rejected with 429.
+ * Charges `cost` units (default 1) against the counter for `clientKey`.
+ * Returns true when allowed, false when rejected with 429. A rejected
+ * request consumes nothing, so a weighted batch that does not fit leaves
+ * the remaining quota usable by a smaller request (#1266).
  */
 function consumeRateLimit(
   clientKey: string,
   windowMs: number,
   maxRequests: number,
   res: Response,
+  cost = 1,
 ): boolean {
   const now = Date.now();
   let entry = store.get(clientKey);
 
   if (!entry || now > entry.resetAt) {
-    const resetAt = now + windowMs;
-    store.set(clientKey, { count: 1, resetAt });
-    setHeaders(res, maxRequests, maxRequests - 1, resetAt);
-    return true;
+    entry = { count: 0, resetAt: now + windowMs };
+    store.set(clientKey, entry, entry.resetAt);
   }
 
-  entry.count++;
-
-  if (entry.count > maxRequests) {
+  if (entry.count + cost > maxRequests) {
     const retryAfter = Math.ceil((entry.resetAt - now) / 1000);
-    console.warn(
-      `[rate-limit] ${clientKey} exceeded limit (${entry.count}/${maxRequests})`,
-    );
+    logger.warn('Rate limit exceeded', { client: clientKey, count: entry.count, cost, limit: maxRequests });
 
     res.set('Retry-After', String(retryAfter));
-    setHeaders(res, maxRequests, 0, entry.resetAt);
+    setHeaders(res, maxRequests, Math.max(0, maxRequests - entry.count), entry.resetAt);
 
     res.status(429).json({
       success: false,
@@ -112,6 +105,7 @@ function consumeRateLimit(
     return false;
   }
 
+  entry.count += cost;
   setHeaders(res, maxRequests, maxRequests - entry.count, entry.resetAt);
   return true;
 }
@@ -120,16 +114,14 @@ function resolveSellerLimitOptions(options: RateLimitOptions = {}): {
   windowMs: number;
   maxRequests: number;
 } {
-  const windowMs =
-    options.windowMs ??
-    Number(process.env.SELLER_RATE_LIMIT_WINDOW_MS || 60_000);
-  const maxRequests =
-    options.maxRequests ?? Number(process.env.SELLER_RATE_LIMIT_MAX || 60);
+  const config = getConfig();
+  const windowMs = options.windowMs ?? config.sellerRateLimitWindowMs;
+  const maxRequests = options.maxRequests ?? config.sellerRateLimitMax;
   return { windowMs, maxRequests };
 }
 
 function sellerLimitsEnabled(): boolean {
-  return process.env.SELLER_RATE_LIMIT_ENABLED !== 'false';
+  return getConfig().sellerRateLimitEnabled;
 }
 
 // ── Middleware factory ───────────────────────────────────────────────────────
@@ -163,13 +155,13 @@ export function rateLimitStub(options: RateLimitOptions = {}) {
  * demo UX unchanged by default.
  */
 export function rateLimitIfEnabled(options?: RateLimitOptions) {
-  const enabled = process.env.RATE_LIMIT_ENABLED === 'true';
+  const enabled = getConfig().rateLimitEnabled;
 
   if (!enabled) {
     return (_req: Request, _res: Response, next: NextFunction): void => next();
   }
 
-  console.log('[rate-limit] Rate limiting enabled (in-memory stub)');
+  logger.info('Rate limiting enabled (in-memory stub)');
   return rateLimitStub(options);
 }
 
@@ -201,10 +193,43 @@ export function sellerCreateRateLimit(options: RateLimitOptions = {}) {
     }
 
     const { windowMs, maxRequests } = resolveSellerLimitOptions(options);
-    const sellerAccount = isMuxedAddress ? extractBaseAddress(sellerKey) : sellerKey;
+    const sellerAccount = req.sellerAccount ?? (isMuxedAddress ? extractBaseAddress(sellerKey) : sellerKey);
     const clientKey = `seller-create|${sellerAccount}`;
 
     if (!consumeRateLimit(clientKey, windowMs, maxRequests, res)) {
+      return;
+    }
+    next();
+  };
+}
+
+/**
+ * Rate-limits batch invoice create per seller, weighted by row count
+ * (#1266): a batch of N invoices costs N units of the same seller-create
+ * quota a single create costs 1 of, under the same counter. The seller is
+ * the session account (`req.sellerAccount`, set by the seller-session
+ * middleware that runs before this one), never a key from the body.
+ * Malformed bodies (no invoice array, empty, or over the batch maximum)
+ * pass through unconsumed so the route can reject them with 400; the
+ * oversize case in particular must not burn quota.
+ */
+export function sellerBatchCreateRateLimit(options: RateLimitOptions = {}) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!sellerLimitsEnabled() || !req.sellerAccount) {
+      next();
+      return;
+    }
+
+    const rows = req.body?.invoices;
+    if (!Array.isArray(rows) || rows.length === 0 || rows.length > batchConfigFromEnv().maxCount) {
+      next();
+      return;
+    }
+
+    const { windowMs, maxRequests } = resolveSellerLimitOptions(options);
+    const clientKey = `seller-create|${req.sellerAccount}`;
+
+    if (!consumeRateLimit(clientKey, windowMs, maxRequests, res, rows.length)) {
       return;
     }
     next();
@@ -224,11 +249,31 @@ export function invoiceVerifyRateLimit(options: RateLimitOptions = {}) {
       return;
     }
 
-    const invoiceId = req.params.id ?? 'unknown';
+    const invoiceId = req.params.id ?? req.params.invoiceId ?? 'unknown';
     const { windowMs, maxRequests } = resolveSellerLimitOptions(options);
     const clientKey = `invoice-verify|${invoiceId}`;
 
     if (!consumeRateLimit(clientKey, windowMs, maxRequests, res)) {
+      return;
+    }
+    next();
+  };
+}
+
+/**
+ * Rate-limits authenticated seller administration by account, regardless of
+ * which endpoint or client IP is used.
+ */
+export function sellerSessionRateLimit(scope: string, options: RateLimitOptions = {}) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const sellerAccount = req.sellerAccount;
+    if (!sellerAccount) {
+      next();
+      return;
+    }
+
+    const { windowMs, maxRequests } = resolveSellerLimitOptions(options);
+    if (!consumeRateLimit(`seller-session|${scope}|${sellerAccount}`, windowMs, maxRequests, res)) {
       return;
     }
     next();

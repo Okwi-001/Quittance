@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import PaymentPage from '../pay/[id]/page';
 import { invoiceApi } from '@/lib/api';
+import { renderWithTestCache } from './test-query-provider';
 
 vi.mock('next/navigation', () => ({
   useParams: () => ({ id: 'inv_1' }),
@@ -13,6 +14,8 @@ vi.mock('sonner', () => ({
 }));
 
 vi.mock('@/lib/api', () => ({
+  invoiceEventsUrl: () => null,
+  sellerEventsUrl: () => null,
   invoiceApi: {
     getById: vi.fn(),
     getPaymentInfo: vi.fn(),
@@ -77,9 +80,18 @@ describe('PaymentPage remaining amount', () => {
     vi.clearAllMocks();
   });
 
+  it('copies the precise unpaid decimal without grouping, units or memo', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    mockInvoice({ ...partialInvoice, amount: '1239.0000001', remainingAmount: '1234.0000001' });
+    renderWithTestCache(<PaymentPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy amount' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('1234.0000001'));
+  });
+
   it('shows only the unpaid remainder on a partially paid invoice', async () => {
     mockInvoice(partialInvoice);
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect((await screen.findAllByText('7.5')).length).toBeGreaterThan(0);
     expect(screen.queryByText('12.5')).not.toBeInTheDocument();
@@ -87,7 +99,7 @@ describe('PaymentPage remaining amount', () => {
 
   it('keeps the invoice total and the paid part visible for context', async () => {
     mockInvoice(partialInvoice);
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     await screen.findAllByText('7.5');
     expect(screen.getByText(/12\.5 XLM total/i)).toBeInTheDocument();
@@ -96,21 +108,21 @@ describe('PaymentPage remaining amount', () => {
 
   it('asks the wallet for the remainder rather than the total', async () => {
     mockInvoice(partialInvoice);
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect(await screen.findByTestId('wallet-payment')).toHaveTextContent('7.5');
   });
 
   it('never shows a negative remainder', async () => {
     mockInvoice({ ...partialInvoice, receivedAmount: '20', remainingAmount: '-7.5' });
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect((await screen.findAllByText('0')).length).toBeGreaterThan(0);
   });
 
   it('shows the full amount when nothing matching has been paid', async () => {
     mockInvoice(unpaidInvoice);
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     expect((await screen.findAllByText('12.5')).length).toBeGreaterThan(0);
     expect(screen.queryByText(/total/i)).not.toBeInTheDocument();

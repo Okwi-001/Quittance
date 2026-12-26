@@ -1,3 +1,4 @@
+import { sellerHeaders } from './seller-session-fixture';
 /**
  * mvp-verify-tx-successful.test.ts
  *
@@ -77,10 +78,10 @@ function horizonTx(
   };
 }
 
-async function call(method: 'GET' | 'POST', path: string, body?: unknown) {
+async function call(method: 'GET' | 'POST', path: string, body?: unknown, session: string | null = SELLER) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
-    headers: body ? { 'content-type': 'application/json' } : undefined,
+    headers: sellerHeaders(session ?? undefined, body !== undefined),
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: response.status, body: (await response.json()) as any };
@@ -161,6 +162,30 @@ describe('MVP verify requires a successful transaction', () => {
       txHash: TX_HASH,
     });
 
+    expect(status).toBe(404);
+    expect(body.code).toBe('TX_NOT_FOUND');
+    await expectStillPending(invoice.id);
+  });
+
+  it('returns retryable 202 while a recently submitted hash is within the ingestion grace period', async () => {
+    const invoice = seedInvoice();
+    getTransaction.mockRejectedValue(Object.assign(new Error('Transaction not found'), { code: 'TX_NOT_FOUND' }));
+    const { status, body } = await call('POST', `/api/invoices/${invoice.id}/verify`, {
+      txHash: TX_HASH,
+      submittedAt: Date.now(),
+    });
+    expect(status).toBe(202);
+    expect(body.code).toBe('TX_PENDING_INGESTION');
+    await expectStillPending(invoice.id);
+  });
+
+  it('returns TX_NOT_FOUND after the submitted hash outlives the ingestion grace period', async () => {
+    const invoice = seedInvoice();
+    getTransaction.mockRejectedValue(Object.assign(new Error('Transaction not found'), { code: 'TX_NOT_FOUND' }));
+    const { status, body } = await call('POST', `/api/invoices/${invoice.id}/verify`, {
+      txHash: TX_HASH,
+      submittedAt: Date.now() - 31_000,
+    });
     expect(status).toBe(404);
     expect(body.code).toBe('TX_NOT_FOUND');
     await expectStillPending(invoice.id);

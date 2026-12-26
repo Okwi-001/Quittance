@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { screen, fireEvent, waitFor, act } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import PaymentPage from '../pay/[id]/page';
 import { invoiceApi } from '@/lib/api';
+import { renderWithTestCache } from './test-query-provider';
 
 vi.mock('next/navigation', () => ({
   useParams: () => ({ id: 'inv_1' }),
@@ -13,6 +14,8 @@ vi.mock('sonner', () => ({
 }));
 
 vi.mock('@/lib/api', () => ({
+  invoiceEventsUrl: () => null,
+  sellerEventsUrl: () => null,
   invoiceApi: {
     getById: vi.fn(),
     getPaymentInfo: vi.fn(),
@@ -85,7 +88,7 @@ describe('PaymentPage wallet control during manual verification', () => {
         }) as never,
     );
 
-    render(<PaymentPage />);
+    renderWithTestCache(<PaymentPage />);
 
     const payControl = await screen.findByTestId('wallet-pay');
     expect(payControl).toBeEnabled();
@@ -98,10 +101,13 @@ describe('PaymentPage wallet control during manual verification', () => {
     await waitFor(() => expect(invoiceApi.verify).toHaveBeenCalledWith('inv_1', TX_HASH));
     expect(screen.getByTestId('wallet-pay')).toBeDisabled();
 
-    // A failed verification must give the control back.
+    // A failed verification after submission must NOT give the control back:
+    // the payment may have landed, so building stays locked (#1271) and the
+    // same hash is retried instead.
     await act(async () => {
       rejectVerify(new Error('verification unavailable'));
     });
-    await waitFor(() => expect(screen.getByTestId('wallet-pay')).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: /retry verification/i })).toBeEnabled());
+    expect(screen.getByTestId('wallet-pay')).toBeDisabled();
   });
 });

@@ -1,3 +1,4 @@
+import { sellerHeaders } from './seller-session-fixture';
 /**
  * The anchor and partial-payment writes are seller-only and only accept a
  * confirmed on-chain transaction. These tests drive the HTTP endpoints and
@@ -7,19 +8,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Server } from 'http';
 import * as StellarSdk from '@stellar/stellar-sdk';
+import { setConfigForTests } from '../src/config/env';
 
 const SELLER = 'GC4VWBK5QSJCBSRWIZJYWCF2SJAPCKU3OFHH4XK7ZBTZ5HCK7VYLU6FL';
 const OTHER_SELLER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 const PAYER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
-const CONTRACT_ID = 'C' + 'A'.repeat(55);
+const CONTRACT_ID = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 7));
 const ANCHOR_TX_HASH = 'c'.repeat(64);
 const PAYMENT_TX_HASH = 'd'.repeat(64);
 
 const getTransaction = vi.fn();
+const { rpcGetTransaction, rpcGetAnchor } = vi.hoisted(() => ({
+  rpcGetTransaction: vi.fn(),
+  rpcGetAnchor: vi.fn(),
+}));
 
 vi.mock('../src/services/stellar.service', () => ({
   default: {
     getTransaction: (hash: string) => getTransaction(hash),
+  },
+}));
+
+vi.mock('../src/services/soroban-rpc-client', () => ({
+  SorobanRpcClient: class {
+    getTransaction(hash: string) {
+      return rpcGetTransaction(hash);
+    }
+
+    getAnchor(contractId: string, seller: string, invoiceId: string) {
+      return rpcGetAnchor(contractId, seller, invoiceId);
+    }
   },
 }));
 
@@ -47,43 +65,41 @@ function seedPaidInvoice() {
   return memoryStorage.markAsPaid(invoice.id, 'e'.repeat(64), PAYER, { ledger: 42 })!;
 }
 
-function anchorReceipt(overrides: { source?: string; invoiceId?: string; digest?: string } = {}) {
-  const invoiceId = overrides.invoiceId;
-  const digest = overrides.digest;
-  return {
-    transaction: { successful: true, source_account: overrides.source ?? SELLER },
-    operations: [
-      {
-        type: 'invoke_host_function',
-        function: {
-          invoke_contract: {
-            contract_id: CONTRACT_ID,
-            function_name: 'anchor',
-            args: [
-              StellarSdk.nativeToScVal(invoiceId, { type: 'string' }).toXDR('base64'),
-              StellarSdk.nativeToScVal(Buffer.from(digest!, 'hex'), { type: 'bytes' }).toXDR('base64'),
-            ],
-          },
-        },
-      },
-    ],
-  };
+function anchorReceipt(invoiceId: string, digest: string) {
+  const envelopeXdr = new StellarSdk.TransactionBuilder(new StellarSdk.Account(SELLER, '1'), {
+    fee: StellarSdk.BASE_FEE,
+    networkPassphrase: StellarSdk.Networks.TESTNET,
+  })
+    .addOperation(
+      new StellarSdk.Contract(CONTRACT_ID).call(
+        'anchor',
+        new StellarSdk.Address(SELLER).toScVal(),
+        StellarSdk.nativeToScVal(invoiceId, { type: 'string' }),
+        StellarSdk.nativeToScVal(Buffer.from(digest, 'hex'), { type: 'bytes' }),
+      ),
+    )
+    .setTimeout(30)
+    .build()
+    .toXDR();
+  return { status: 'SUCCESS' as const, envelopeXdr };
 }
 
-async function call(method: 'GET' | 'POST', path: string, body?: unknown) {
+async function call(method: 'GET' | 'POST', path: string, body?: unknown, session: string | null = SELLER) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
-    headers: body ? { 'content-type': 'application/json' } : undefined,
+    headers: sellerHeaders(session ?? undefined, body !== undefined),
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: response.status, body: (await response.json()) as any };
 }
 
 beforeEach(async () => {
-  process.env.RECEIPT_ANCHOR_CONTRACT_ID = CONTRACT_ID;
+  setConfigForTests({ RECEIPT_ANCHOR_CONTRACT_ID: CONTRACT_ID });
   memoryStorage.clear();
   memoCounter = 0;
   getTransaction.mockReset();
+  rpcGetTransaction.mockReset();
+  rpcGetAnchor.mockReset();
 
   await new Promise<void>((resolve) => {
     server = app.listen(0, () => resolve());
@@ -94,21 +110,21 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  delete process.env.RECEIPT_ANCHOR_CONTRACT_ID;
+  setConfigForTests({});
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
 describe('POST /api/invoices/:id/anchor', () => {
-  it('refuses a caller that omits sellerPublicKey', async () => {
+  it('refuses a caller that has no seller session', async () => {
     const invoice = seedPaidInvoice();
     const digest = computeCanonicalDigest(invoice);
 
     const { status } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
       digest,
       txHash: ANCHOR_TX_HASH,
-    });
+    }, null);
 
-    expect(status).toBe(403);
+    expect(status).toBe(401);
     expect(getTransaction).not.toHaveBeenCalled();
     expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBeUndefined();
   });
@@ -120,17 +136,18 @@ describe('POST /api/invoices/:id/anchor', () => {
     const { status } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
       digest,
       txHash: ANCHOR_TX_HASH,
-      sellerPublicKey: OTHER_SELLER,
-    });
+      sellerPublicKey: SELLER,
+    }, OTHER_SELLER);
 
-    expect(status).toBe(403);
+    expect(status).toBe(404);
     expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBeUndefined();
   });
 
   it('does not store a hash missing from the chain', async () => {
     const invoice = seedPaidInvoice();
     const digest = computeCanonicalDigest(invoice);
-    getTransaction.mockRejectedValueOnce(new Error('Transaction not found'));
+    rpcGetTransaction.mockResolvedValueOnce({ status: 'NOT_FOUND' });
+    rpcGetAnchor.mockResolvedValueOnce(null);
 
     const { status, body } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
       digest,
@@ -138,18 +155,23 @@ describe('POST /api/invoices/:id/anchor', () => {
       sellerPublicKey: SELLER,
     });
 
-    expect(status).toBe(400);
-    expect(body.code).toBe('ANCHOR_TX_NOT_FOUND');
+    expect(status).toBe(202);
+    expect(body.code).toBe('ANCHOR_TX_NOT_FINAL');
     expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBeUndefined();
   });
 
   it('does not store a transaction that is not the anchor call', async () => {
     const invoice = seedPaidInvoice();
     const digest = computeCanonicalDigest(invoice);
-    getTransaction.mockResolvedValueOnce({
-      transaction: { successful: true, source_account: SELLER },
-      operations: [{ type: 'payment' }],
-    });
+    const invalid = new StellarSdk.TransactionBuilder(new StellarSdk.Account(SELLER, '1'), {
+      fee: StellarSdk.BASE_FEE,
+      networkPassphrase: StellarSdk.Networks.TESTNET,
+    }).addOperation(StellarSdk.Operation.payment({
+      destination: OTHER_SELLER,
+      asset: StellarSdk.Asset.native(),
+      amount: '1',
+    })).setTimeout(30).build().toXDR();
+    rpcGetTransaction.mockResolvedValueOnce({ status: 'SUCCESS', envelopeXdr: invalid });
 
     const { status, body } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
       digest,
@@ -158,14 +180,15 @@ describe('POST /api/invoices/:id/anchor', () => {
     });
 
     expect(status).toBe(400);
-    expect(body.code).toBe('ANCHOR_TX_MISMATCH');
+    expect(body.code).toBe('WRONG_CONTRACT');
     expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBeUndefined();
   });
 
   it('stores the hash of a confirmed seller anchor call', async () => {
     const invoice = seedPaidInvoice();
     const digest = computeCanonicalDigest(invoice);
-    getTransaction.mockResolvedValueOnce(anchorReceipt({ invoiceId: invoice.id, digest }));
+    rpcGetTransaction.mockResolvedValueOnce(anchorReceipt(invoice.id, digest));
+    rpcGetAnchor.mockResolvedValueOnce({ invoiceId: invoice.id, digest });
 
     const { status, body } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
       digest,
@@ -177,17 +200,67 @@ describe('POST /api/invoices/:id/anchor', () => {
     expect(body.success).toBe(true);
     expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBe(ANCHOR_TX_HASH);
   });
+
+  it('uses the on-chain state when Soroban RPC has pruned the transaction', async () => {
+    const invoice = seedPaidInvoice();
+    const digest = computeCanonicalDigest(invoice);
+    rpcGetTransaction.mockResolvedValueOnce({ status: 'NOT_FOUND' });
+    rpcGetAnchor.mockResolvedValueOnce({ invoiceId: invoice.id, digest });
+
+    const { status, body } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
+      digest,
+      txHash: ANCHOR_TX_HASH,
+    });
+
+    expect(status).toBe(200);
+    expect(body.success).toBe(true);
+    expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBe(ANCHOR_TX_HASH);
+  });
+
+  it('rejects a successful transaction when the contract state has another digest', async () => {
+    const invoice = seedPaidInvoice();
+    const digest = computeCanonicalDigest(invoice);
+    rpcGetTransaction.mockResolvedValueOnce(anchorReceipt(invoice.id, digest));
+    rpcGetAnchor.mockResolvedValueOnce({ invoiceId: invoice.id, digest: 'ff'.repeat(32) });
+
+    const { status, body } = await call('POST', `/api/invoices/${invoice.id}/anchor`, {
+      digest,
+      txHash: ANCHOR_TX_HASH,
+    });
+
+    expect(status).toBe(400);
+    expect(body.code).toBe('WRONG_DIGEST');
+    expect(memoryStorage.getInvoiceById(invoice.id)?.anchoringTxHash).toBeUndefined();
+  });
+});
+
+describe('POST /api/invoices/:id/anchor/verify', () => {
+  it('verifies recorded anchors from contract state when RPC no longer has the envelope', async () => {
+    const invoice = seedPaidInvoice();
+    const digest = computeCanonicalDigest(invoice);
+    memoryStorage.updateInvoice(invoice.id, { anchoringTxHash: ANCHOR_TX_HASH });
+    rpcGetTransaction.mockResolvedValueOnce({ status: 'NOT_FOUND' });
+    rpcGetAnchor.mockResolvedValueOnce({ invoiceId: invoice.id, digest });
+
+    const { status, body } = await call(
+      'POST',
+      `/api/invoices/${invoice.id}/anchor/verify`,
+    );
+
+    expect(status).toBe(200);
+    expect(body.data).toEqual({ verified: true, txHash: ANCHOR_TX_HASH });
+  });
 });
 
 describe('POST /api/invoices/:id/partial-payment', () => {
-  it('refuses a caller that omits sellerPublicKey and appends no history', async () => {
+  it('refuses a caller that has no seller session and appends no history', async () => {
     const invoice = seedInvoice();
 
     const { status } = await call('POST', `/api/invoices/${invoice.id}/partial-payment`, {
       txHash: PAYMENT_TX_HASH,
-    });
+    }, null);
 
-    expect(status).toBe(403);
+    expect(status).toBe(401);
     expect(memoryStorage.getStatusHistory(invoice.id).map((row) => row.status)).toEqual([
       'CREATED',
     ]);
@@ -198,10 +271,10 @@ describe('POST /api/invoices/:id/partial-payment', () => {
 
     const { status } = await call('POST', `/api/invoices/${invoice.id}/partial-payment`, {
       txHash: PAYMENT_TX_HASH,
-      sellerPublicKey: OTHER_SELLER,
-    });
+      sellerPublicKey: SELLER,
+    }, OTHER_SELLER);
 
-    expect(status).toBe(403);
+    expect(status).toBe(404);
     expect(memoryStorage.getStatusHistory(invoice.id).map((row) => row.status)).toEqual([
       'CREATED',
     ]);

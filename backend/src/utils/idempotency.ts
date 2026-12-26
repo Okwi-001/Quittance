@@ -11,6 +11,8 @@
 
 import { amountToStroops } from './amount-compare';
 import { NATIVE_ASSET_CODE, normalizeAssetCode } from './asset-helpers';
+import { BoundedMap } from './bounded-map';
+import { getConfig } from '../config/env';
 
 export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
 export const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
@@ -27,15 +29,17 @@ export interface IdempotencyPayload {
   amount: number | string;
   assetCode?: string | null;
   assetIssuer?: string | null;
+  payees?: Array<{ address: string; bps: number }> | null;
+  feeSponsorshipEnabled?: boolean;
 }
 
-/** Error thrown when an Idempotency-Key is reused with a different amount or asset. */
+/** Error thrown when an Idempotency-Key is reused with different invoice terms. */
 export class IdempotencyConflictError extends Error {
   public readonly code = 'IDEMPOTENCY_KEY_REUSED' as const;
   public readonly status = 409 as const;
 
   constructor(
-    message = 'Idempotency-Key was already used with a different amount or asset.',
+    message = 'Idempotency-Key was already used with different invoice terms.',
   ) {
     super(message);
     this.name = 'IdempotencyConflictError';
@@ -53,7 +57,14 @@ export function buildIdempotencyFingerprint(payload: IdempotencyPayload): string
   const assetCode = normalizeAssetCode(payload.assetCode);
   const assetIssuer =
     assetCode === NATIVE_ASSET_CODE ? '' : (payload.assetIssuer ?? '').trim();
-  return `${stroops}|${assetCode}|${assetIssuer}`;
+  const sponsored = payload.feeSponsorshipEnabled === true ? '|fee-sponsored' : '';
+  const base = `${stroops}|${assetCode}|${assetIssuer}${sponsored}`;
+  if (!payload.payees || payload.payees.length === 0) return base;
+  const payees = payload.payees
+    .map((payee) => `${payee.address}:${payee.bps}`)
+    .sort()
+    .join(',');
+  return `${base}|${payees}`;
 }
 
 /**
@@ -81,29 +92,28 @@ export function parseIdempotencyKey(raw: unknown): IdempotencyKeyParseResult {
 
 interface CompletedEntry {
   invoiceId: string;
+  /** Set instead of a single id for batch creates (#1266). */
+  invoiceIds?: string[];
   expiresAt: number;
   fingerprint?: string;
 }
 
 interface InFlightEntry {
-  promise: Promise<{ id: string }>;
+  promise: Promise<{ id: string } | Array<{ id: string }>>;
   fingerprint?: string;
 }
 
-const completed = new Map<string, CompletedEntry>();
+// Completed keys are bounded so many distinct keys cannot grow memory without
+// limit; each lives until its own TTL and, at the cap, the oldest goes first.
+// In-flight entries stay in a plain Map: evicting one would let a retry
+// create a second invoice. They are removed as soon as the create settles.
+const completed = new BoundedMap<string, CompletedEntry>(getConfig().idempotencyMaxKeys, DEFAULT_TTL_MS);
 const inFlight = new Map<string, InFlightEntry>();
 
 function scopeOf(sellerPublicKey: string, key: string): string {
   return JSON.stringify([sellerPublicKey, key]);
 }
 
-function sweepExpired(now: number): void {
-  for (const [scope, entry] of completed.entries()) {
-    if (entry.expiresAt <= now) {
-      completed.delete(scope);
-    }
-  }
-}
 
 /** Clears every remembered key (for tests). */
 export function clearIdempotencyStore(): void {
@@ -127,9 +137,6 @@ export async function createOnce<T extends { id: string }>(
   fingerprint?: string,
 ): Promise<{ invoice: T; replayed: boolean }> {
   const scope = scopeOf(sellerPublicKey, key);
-  const now = Date.now();
-  sweepExpired(now);
-
   const done = completed.get(scope);
   if (done) {
     const existing = await lookup(done.invoiceId);
@@ -168,12 +175,130 @@ export async function createOnce<T extends { id: string }>(
   inFlight.set(scope, { promise: attempt, fingerprint });
   try {
     const invoice = await attempt;
-    completed.set(scope, {
-      invoiceId: invoice.id,
-      expiresAt: Date.now() + ttlMs,
-      fingerprint,
-    });
+    const expiresAt = Date.now() + ttlMs;
+    completed.set(scope, { invoiceId: invoice.id, expiresAt, fingerprint }, expiresAt);
     return { invoice, replayed: false };
+  } finally {
+    inFlight.delete(scope);
+  }
+}
+
+/**
+ * Canonical fingerprint of a whole batch: one monetary fingerprint per row
+ * (see `buildIdempotencyFingerprint`) plus the row fields that change what
+ * the created invoice says. Any difference — including a batch that only
+ * partially overlaps the original — is a different fingerprint, so reusing
+ * the key is a conflict rather than a partial replay.
+ */
+export function buildBatchIdempotencyFingerprint(
+  rows: Array<
+    IdempotencyPayload & {
+      sellerPublicKey?: string;
+      memo?: string;
+      customerName?: string;
+      customerEmail?: string;
+      description?: string;
+      sellerName?: string;
+      sellerEmail?: string;
+      expiresInDays?: number;
+      expiresAt?: string;
+      lineItems?: unknown;
+    }
+  >,
+): string {
+  return JSON.stringify(
+    rows.map((row) => [
+      buildIdempotencyFingerprint(row),
+      row.sellerPublicKey ?? '',
+      row.memo ?? '',
+      row.customerName ?? '',
+      row.customerEmail ?? '',
+      row.description ?? '',
+      row.sellerName ?? '',
+      row.sellerEmail ?? '',
+      row.expiresInDays ?? '',
+      row.expiresAt ?? '',
+      row.lineItems ?? null,
+    ]),
+  );
+}
+
+/**
+ * Batch form of `createOnce` (#1266): runs `create` at most once per
+ * (seller, key) and replays the whole created set, in input order, on a
+ * retry with the same fingerprint. A different fingerprint under the same
+ * key — even a partially overlapping batch — throws
+ * `IdempotencyConflictError` and creates nothing. Batch keys are scoped
+ * separately from single-create keys, so the same key string can be used
+ * once for a single invoice and once for a batch.
+ */
+export async function createBatchOnce<T extends { id: string }>(
+  sellerPublicKey: string,
+  key: string,
+  lookup: (invoiceId: string) => Promise<T | null | undefined>,
+  create: () => Promise<T[]>,
+  ttlMs: number = DEFAULT_TTL_MS,
+  fingerprint?: string,
+): Promise<{ invoices: T[]; replayed: boolean }> {
+  const scope = scopeOf(sellerPublicKey, `batch:${key}`);
+
+  const done = completed.get(scope);
+  if (done?.invoiceIds) {
+    if (
+      fingerprint !== undefined &&
+      done.fingerprint !== undefined &&
+      done.fingerprint !== fingerprint
+    ) {
+      throw new IdempotencyConflictError(
+        'Idempotency-Key was already used with a different batch of invoices.',
+      );
+    }
+    const existing: T[] = [];
+    for (const invoiceId of done.invoiceIds) {
+      const invoice = await lookup(invoiceId);
+      if (!invoice) break;
+      existing.push(invoice);
+    }
+    if (existing.length === done.invoiceIds.length) {
+      return { invoices: existing, replayed: true };
+    }
+    completed.delete(scope);
+  }
+
+  const pending = inFlight.get(scope);
+  if (pending) {
+    if (
+      fingerprint !== undefined &&
+      pending.fingerprint !== undefined &&
+      pending.fingerprint !== fingerprint
+    ) {
+      throw new IdempotencyConflictError(
+        'Idempotency-Key was already used with a different batch of invoices.',
+      );
+    }
+    try {
+      return { invoices: (await pending.promise) as T[], replayed: true };
+    } catch {
+      return createBatchOnce(sellerPublicKey, key, lookup, create, ttlMs, fingerprint);
+    }
+  }
+
+  const attempt = create();
+  inFlight.set(scope, { promise: attempt, fingerprint });
+  try {
+    const invoices = await attempt;
+    const expiresAt = Date.now() + ttlMs;
+    completed.set(
+      scope,
+      {
+        invoiceId: invoices[0]?.id ?? '',
+        invoiceIds: invoices.map((invoice) => invoice.id),
+        expiresAt,
+        fingerprint,
+      },
+      expiresAt,
+    );
+    return { invoices, replayed: false };
   } finally {
     inFlight.delete(scope);
   }

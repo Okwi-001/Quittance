@@ -68,7 +68,7 @@ npm run dev:mvp     # http://localhost:3001
 # Frontend
 cd frontend
 npm install
-cp env.mvp.local .env.local
+cp .env.example .env.local
 npm run dev         # http://localhost:3000
 ```
 
@@ -77,6 +77,19 @@ npm run dev         # http://localhost:3000
 1. Run a local smoke test: create an invoice, check the API health endpoint
 2. Run `npx tsc --noEmit` in the affected workspace if you changed TypeScript files
 3. Ensure your author identity matches your GitHub account
+
+### Frontend checks before opening a pull request
+
+```bash
+cd frontend
+npm ci
+npm test
+npm run lint
+npm run build
+npm run test:e2e
+```
+
+These match the jobs in `.github/workflows/frontend-typecheck.yml`.
 
 ### Code style
 

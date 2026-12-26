@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { toInvoiceDTO, type InvoiceDTO } from '../invoice-dto';
+import { invoiceKeyForNetwork } from '../invoice-key';
 
 function makeInvoice(overrides: Partial<Parameters<typeof toInvoiceDTO>[0]> = {}) {
   return {
@@ -37,6 +38,7 @@ describe('toInvoiceDTO', () => {
     expect(result).toEqual({
       id: 'inv-001',
       network: 'TESTNET',
+      invoiceKey: invoiceKeyForNetwork('TESTNET', 'inv-001'),
       sellerPublicKey: 'GD5Q...ABCD',
       amount: 100,
       lineItems: [{ label: 'Test invoice', quantity: 1, unitPrice: 100 }],
@@ -124,6 +126,7 @@ describe('toInvoiceDTO', () => {
     expect(result).toEqual({
       id: 'inv-001',
       network: 'TESTNET',
+      invoiceKey: invoiceKeyForNetwork('TESTNET', 'inv-001'),
       sellerPublicKey: 'GD5Q...ABCD',
       amount: 100,
       lineItems: [{ label: 'Test invoice', quantity: 1, unitPrice: 100 }],
@@ -159,6 +162,7 @@ describe('toInvoiceDTO', () => {
     expect(result).toEqual({
       id: 'inv-001',
       network: 'TESTNET',
+      invoiceKey: invoiceKeyForNetwork('TESTNET', 'inv-001'),
       sellerPublicKey: 'GD5Q...ABCD',
       amount: 100,
       lineItems: [{ label: 'Test invoice', quantity: 1, unitPrice: 100 }],
@@ -199,6 +203,16 @@ describe('toInvoiceDTO', () => {
     expect(result.expiryExtended).toBe(true);
   });
 
+  it('exposes invoiceKey derived from the DTO network and invoice id', () => {
+    const id = '550e8400-e29b-41d4-a716-446655440000';
+    expect(toInvoiceDTO(makeInvoice({ id })).invoiceKey).toBe(
+      invoiceKeyForNetwork('TESTNET', id),
+    );
+    expect(toInvoiceDTO(makeInvoice({ id }), { network: 'PUBLIC' }).invoiceKey).toBe(
+      invoiceKeyForNetwork('PUBLIC', id),
+    );
+  });
+
   it('locks the DTO field list to the current invoice-scoped keys', () => {
     const result = toInvoiceDTO(makeInvoice());
 
@@ -212,6 +226,7 @@ describe('toInvoiceDTO', () => {
       'expiresAt',
       'expiryExtended',
       'id',
+      'invoiceKey',
       'ledger',
       'lineItems',
       'memo',
@@ -231,6 +246,8 @@ describe('toInvoiceDTO', () => {
     ]);
     expect(result).not.toHaveProperty('proofDigest');
     expect(result).not.toHaveProperty('proofCanonical');
+    expect(result).not.toHaveProperty('receiptDigest');
+    expect(result).not.toHaveProperty('receiptFields');
   });
 
   it('omits private contact emails from the public invoice view', () => {
@@ -263,14 +280,24 @@ describe('toInvoiceDTO', () => {
       status: 'PAID',
       paymentTxHash: 'a'.repeat(64),
       payerPublicKey: 'GPAYER',
+      ledger: 4242,
     });
     const testnet = toInvoiceDTO(invoice, { network: 'TESTNET' });
     const publicNetwork = toInvoiceDTO(invoice, { network: 'PUBLIC' });
 
     expect(testnet.network).toBe('TESTNET');
     expect(publicNetwork.network).toBe('PUBLIC');
-    expect(testnet.proofCanonical?.split('\n')[0]).toBe(testnet.network);
-    expect(publicNetwork.proofCanonical?.split('\n')[0]).toBe(publicNetwork.network);
+    expect(testnet.deprecatedLegacyProofCanonical?.split('\n')[0]).toBe(testnet.network);
+    expect(publicNetwork.deprecatedLegacyProofCanonical?.split('\n')[0]).toBe(publicNetwork.network);
+    // The unified digest binds the full passphrase, so it differs per network.
+    expect(testnet.receiptDigest?.scheme).toBe('quittance-receipt-v1');
+    expect(testnet.receiptFields?.networkPassphrase).toBe(
+      'Test SDF Network ; September 2015',
+    );
+    expect(publicNetwork.receiptFields?.networkPassphrase).toBe(
+      'Public Global Stellar Network ; September 2015',
+    );
+    expect(testnet.receiptDigest?.hex).not.toBe(publicNetwork.receiptDigest?.hex);
   });
 
   it('normalizes supported invoice number fields', () => {
